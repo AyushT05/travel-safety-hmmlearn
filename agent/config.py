@@ -38,3 +38,4 @@ SNAPSHOT_LOCATION_ROWS = 400     # newest rows per trip (about 33 min at 5 s pin
 COVERAGE_REFRESH_S = 600        # rebuild the crowd-sourced coverage map at most this often
 REGION_MIN_SILENCE_S = 600      # start drawing a search region once a silence has lasted this long
 REGION_REFRESH_S = 300          # and refresh it at most this often
+OUTLOOK_REFRESH_S = 600       # republish each trip's route coverage outlook at most this often

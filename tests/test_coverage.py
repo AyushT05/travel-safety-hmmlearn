@@ -95,3 +95,14 @@ def test_two_of_five_or_spread_out_silences_are_not_an_outage():
 def test_half_of_three_active_trips_counts():
     s = [_st(0, 12.3, 76.6, NOW), _st(1, 12.3, 76.6, NOW + 60), _st(2, 12.3, 76.6, NOW, silent=False)]
     assert len(cv.detect_corridor_outages(s)) == 1
+
+
+def test_route_outlook_lists_weak_stretches_and_known_share():
+    cov = _map_with((76.66, 76.70))
+    o = cv.route_outlook(cov, [[12.3001, 76.60], [12.3001, 76.75]])
+    assert len(o["segments"]) == 1 and o["segments"][0]["state"] == "dead"
+    s = o["segments"][0]
+    assert 4000 < s["start_m"] < 7000 and s["end_m"] > s["start_m"] + 3000 and o["total_m"] > 15000
+    assert 0 < o["known_share"] <= 1
+    assert cv.route_outlook(cv.CoverageMap.from_rows([], NOW), [[12.3, 76.6], [12.3, 76.7]])["segments"] == []
+    assert cv.route_outlook(cov, []) is None

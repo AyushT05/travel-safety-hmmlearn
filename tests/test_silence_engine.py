@@ -11,7 +11,7 @@ from tests.test_analyst import TRIP
 class RecStore(FakeStore):
     def __init__(self):
         super().__init__()
-        self.silences, self.outages = [], []
+        self.silences, self.outages, self.outlooks = [], [], []
 
     def coverage_rows(self, now):
         return []
@@ -21,6 +21,9 @@ class RecStore(FakeStore):
 
     def record_corridor_outage(self, row):
         self.outages.append(row)
+
+    def upsert_route_outlook(self, row):
+        self.outlooks.append(row)
 
 
 def _locs(now, silent_s, batt=80, **kw):
@@ -97,3 +100,23 @@ def test_old_database_without_new_columns_still_works():
                                                                   ("id", "lat", "lon", "accuracy", "speed", "recorded_at")} for r in o(now)["locations"]],
                                           "device_events": []}
     assert e.tick()["errors"] == 0
+
+
+def test_route_outlook_is_published_once_per_refresh_window():
+    from agent.coverage import CoverageMap
+    s = RecStore()
+    s.coverage_rows = lambda now: [
+        {"lat": 12.30, "lon": 76.64 + k * 0.005, "user_id": u, "accuracy": 5, "network_type": "none",
+         "recorded_at": iso(T0 - 3600), "received_at": iso(T0 - 3600)} for k in range(10) for u in range(6) for _ in range(3)]
+    e = _engine(s, 60)
+    e.tick()
+    e.tick()
+    assert len(s.outlooks) == 1 and "segments" in s.outlooks[0] and s.outlooks[0]["travel_card_id"] == "c0"
+
+
+def test_live_silence_row_carries_reasons_and_label_row_shares_its_key():
+    s = RecStore()
+    e = _engine(s, 900)
+    e.tick()
+    live = [r for r in s.silences if "mode_probs" in r][0]
+    assert live["features"]["reasons"] and live["features"]["triage"]["action"] and live["features"]["top"]

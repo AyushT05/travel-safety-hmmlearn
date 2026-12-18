@@ -55,6 +55,7 @@ class Engine:
         self.dem = dem                                 # elevation source for the search region (lazy TerrainTilesDem)
         self._cov = (0.0, None)                        # (built_at, CoverageMap): rebuilt every COVERAGE_REFRESH_S
         self._region_at = {}                           # (trip, silence start) -> last region computation
+        self._outlook_at = {}                          # trip id -> last route-outlook publish
 
 
     # ------------------------------------------------------------------ radio twin / silence forensics helpers
@@ -107,7 +108,8 @@ class Engine:
             lost = next((s for s in signals if s.kind == "signal_lost"), None)
             sil = lost.detail.get("silence") if lost else None
             if lost and sil:
-                row = {"travel_card_id": trip["id"], "started_at": iso(lost.at), "features": sil["features"],
+                row = {"travel_card_id": trip["id"], "started_at": iso(lost.at),
+                       "features": {**sil["features"], "reasons": sil["reasons"], "triage": sil["triage"], "top": sil["top"]},
                        "mode_probs": sil["probs"]}
                 key = (trip["id"], round(lost.at))
                 if lost.detail["age_s"] >= config.REGION_MIN_SILENCE_S and now - self._region_at.get(key, 0) >= config.REGION_REFRESH_S:
@@ -120,12 +122,33 @@ class Engine:
                 if now - sl["end"] <= 900:                 # just ended: label it from what the phone did
                     lab = label_silence(sl, evs)
                     a = sl["last_before"]
-                    up({"travel_card_id": trip["id"], "started_at": iso(sl["start"]), "ended_at": iso(sl["end"]),
+                    # same key as the live row (recorded time of the last fix) so the label MERGES into it
+                    up({"travel_card_id": trip["id"], "started_at": iso(a["t"]), "ended_at": iso(sl["end"]),
                         "label": lab["label"], "label_source": lab["label_source"],
                         "features": {"batt": a["batt"], "charging": a["charging"], "net": a["net"], "bars": a["bars"],
                                      "backfilled_fixes": len(sl["backfill"])}})
         except Exception:  # noqa: BLE001
             log.exception("silence persist failed for trip %s", trip.get("id"))
+
+    def _outlook(self, trip, snap, now):
+        """Publish where along this trip's planned route the signal is expected to be weak (the phone caches it)."""
+        up = getattr(self.store, "upsert_route_outlook", None)
+        cov = snap.get("coverage")
+        route = trip.get("planned_route")
+        poly = route.get("polyline") if isinstance(route, dict) else None
+        if up is None or cov is None or not poly or not trip.get("id"):
+            return
+        if now - self._outlook_at.get(trip["id"], 0) < config.OUTLOOK_REFRESH_S:
+            return
+        self._outlook_at[trip["id"]] = now
+        try:
+            from .coverage import route_outlook
+            o = route_outlook(cov, poly)
+            if o:
+                up({"travel_card_id": trip["id"], "user_id": trip.get("user_id"), "segments": o["segments"],
+                    "total_m": o["total_m"], "known_share": o["known_share"], "updated_at": iso(now)})
+        except Exception:  # noqa: BLE001
+            log.exception("route outlook failed for trip %s", trip.get("id"))
 
     def _region(self, trip, snap, lost, sil, now):
         from .region import TerrainTilesDem, silence_region
@@ -184,6 +207,7 @@ class Engine:
                 res = score_signals(signals, ctx)
                 lk = _lk_dict(ctx.get("last_known"), now)
                 self._silence_persist(trip, snap, signals, now)
+                self._outlook(trip, snap, now)
                 self._sync(f"trip:{trip['id']}", "trip_risk", res, signals, ctx, trip, now, stats, lk,
                            base={"user_id": trip["user_id"], "travel_card_id": trip["id"]})
                 for s in signals:

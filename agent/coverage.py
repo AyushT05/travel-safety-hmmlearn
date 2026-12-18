@@ -177,6 +177,31 @@ def next_weak_segment(cov: CoverageMap, polyline, lat: float, lon: float, horizo
     return None
 
 
+def route_outlook(cov: CoverageMap, polyline) -> Optional[dict]:
+    """Every dead/gray stretch of the WHOLE planned route, in metres from the route start. The phone downloads this
+    once (while it has data), keeps it, and works out 'weak signal ahead' on its own, so the warning still works
+    after it has gone offline. known_share = fraction of the route that has enough observations to say anything."""
+    if not polyline or len(polyline) < 2:
+        return None
+    dense = _densify(polyline)
+    st = _states(cov, dense)
+    segs, i = [], 0
+    while i < len(dense):
+        if st[i] in WEAK:
+            j = i
+            while j + 1 < len(dense) and st[j + 1] in WEAK:
+                j += 1
+            segs.append({"state": "dead" if "dead" in st[i:j + 1] else "gray",
+                         "start_m": round(dense[i][2]), "end_m": round(dense[j][2] + 100),
+                         "enter": [round(dense[i][0], 5), round(dense[i][1], 5)],
+                         "exit": [round(dense[j][0], 5), round(dense[j][1], 5)]})
+            i = j + 1
+        else:
+            i += 1
+    known = sum(1 for x in st if x != "unknown") / max(1, len(st))
+    return {"segments": segs, "total_m": round(dense[-1][2]), "known_share": round(known, 2)}
+
+
 def remaining_weak_m(cov: CoverageMap, polyline, lat: float, lon: float):
     """If the traveller's position is INSIDE a weak stretch of the route: metres left until it ends, else None."""
     if not polyline or len(polyline) < 2:

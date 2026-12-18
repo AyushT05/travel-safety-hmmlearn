@@ -79,6 +79,11 @@ class AgentStore:
                            headers={**self.h, "Prefer": "resolution=merge-duplicates,return=minimal"}, json=row)
         r.raise_for_status()
 
+    def upsert_route_outlook(self, row):
+        r = self.http.post(f"{self.base}/trip_coverage_outlook?on_conflict=travel_card_id",
+                           headers={**self.h, "Prefer": "resolution=merge-duplicates,return=minimal"}, json=row)
+        r.raise_for_status()
+
     def record_corridor_outage(self, row):
         r = self.http.post(f"{self.base}/corridor_outages?on_conflict=area,detected_bucket",
                            headers={**self.h, "Prefer": "resolution=merge-duplicates,return=minimal"}, json=row)
