@@ -44,6 +44,32 @@ def _fixes(locations):
     return out
 
 
+def _silence_for(snap, now):
+    """Why did the stream stop? Only when the phone reported battery/radio telemetry; never breaks signal detection."""
+    try:
+        from . import silence
+        from .coverage import remaining_weak_m
+        cov = snap.get("coverage")
+        rows = snap.get("locations") or []
+        if not any(r.get("battery_level") is not None or r.get("network_type") for r in rows[:5]) \
+                and not snap.get("device_events"):
+            return None
+        rem = None
+        trip = snap.get("trip") or {}
+        route = trip.get("planned_route")
+        poly = route.get("polyline") if isinstance(route, dict) else None
+        f = silence.build_features(snap, now, cov)
+        if cov is not None and poly and f:
+            m = remaining_weak_m(cov, poly, f["lat"], f["lon"])
+            if m is not None:
+                from .coverage import expected_reemergence
+                e = expected_reemergence(f["last_t"], m, trip.get("transport_mode"))
+                rem = max(0.0, e["t_max"] - now)
+        return silence.analyse_silence(snap, now, cov, hole_remaining_s=rem)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _is_good(f):
     return f["acc"] is None or f["acc"] <= config.GOOD_FIX_ACCURACY_M
 
@@ -123,12 +149,16 @@ def extract_signals(snap, zones, now):
         for a in snap.get("alerts") or []:
             if a.get("type") == "dropout" and a.get("status") in ("open", "acknowledged"):
                 ev.append(f"alert:{a['id']}")
-        sigs.append(Signal(
-            "signal_lost", ev, last["t"],
-            f"No location update for {int(age // 60)} min; last fix at {hhmm(last['t'])}"
-            f"{' while moving' if moving else ''}.",
-            {"age_s": round(age), "moving_before_loss": moving, "near_zone_id": near_zone,
-             "last_accuracy_m": last["acc"]}))
+        detail = {"age_s": round(age), "moving_before_loss": moving, "near_zone_id": near_zone,
+                  "last_accuracy_m": last["acc"]}
+        text = (f"No location update for {int(age // 60)} min; last fix at {hhmm(last['t'])}"
+                f"{' while moving' if moving else ''}.")
+        sil = _silence_for(snap, now)
+        if sil:
+            detail["silence"] = sil
+            if sil["confidence"] >= 0.5 and sil["top"] != "app_killed":
+                text += f" Most likely cause: {sil['top'].replace('_', ' ')} ({round(sil['confidence'] * 100)}%)."
+        sigs.append(Signal("signal_lost", ev, last["t"], text, detail))
 
     # --- prolonged_rest: HSMM duration tail, only if the state was computed from the fixes we have ---
     act = snap.get("activity")

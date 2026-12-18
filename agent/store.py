@@ -36,25 +36,70 @@ class AgentStore:
         rows = [t for t in self.active_trips(now) if t["user_id"] == user_id]
         return rows[0] if rows else None
 
+    # Telemetry columns the Silence Forensics classifier reads. Older databases lack some: fall back to the original select.
+    LOC_BASE = "id,lat,lon,accuracy,speed,recorded_at"
+    LOC_FULL = LOC_BASE + ",received_at,battery_level,battery_charging,battery_saver,network_type,cellular_generation,signal_bars"
+
+    def _locs(self, flt, now):
+        params = {**flt, "order": "recorded_at.desc", "limit": config.SNAPSHOT_LOCATION_ROWS}
+        try:
+            return self._get("locations", {**params, "select": self.LOC_FULL})
+        except httpx.HTTPStatusError:
+            return self._get("locations", {**params, "select": self.LOC_BASE})
+
+    def device_events(self, trip, now, window_s=3600):
+        """The traveller's recent breadcrumbs. Filtered by user (not card): app_started has no travel card."""
+        if not trip.get("user_id"):
+            return []
+        try:
+            return self._get("device_events", {"user_id": f"eq.{trip['user_id']}", "at": f"gte.{iso(now - window_s)}",
+                                               "order": "at.desc", "limit": 50, "select": "kind,at,data"})
+        except httpx.HTTPStatusError:
+            return []
+
+    def device_info(self, trip):
+        """Phone make from the newest app_started breadcrumb (OS background-kill prior). {} when unknown."""
+        try:
+            rows = self._get("device_events", {"user_id": f"eq.{trip['user_id']}", "kind": "eq.app_started",
+                                               "order": "at.desc", "limit": 1, "select": "data"})
+            return (rows[0].get("data") or {}) if rows else {}
+        except httpx.HTTPStatusError:
+            return {}
+
+    def coverage_rows(self, now, days=30, limit=30000):
+        """Recent fixes from ALL travellers, only the columns the coverage map needs."""
+        try:
+            return self._get("locations", {"recorded_at": f"gte.{iso(now - days * 86400)}", "order": "recorded_at.desc",
+                                           "limit": limit, "select": "lat,lon,accuracy,user_id,recorded_at,received_at,network_type,cellular_generation"})
+        except httpx.HTTPStatusError:
+            return []
+
+    def upsert_silence_event(self, row):
+        r = self.http.post(f"{self.base}/silence_events?on_conflict=travel_card_id,started_at",
+                           headers={**self.h, "Prefer": "resolution=merge-duplicates,return=minimal"}, json=row)
+        r.raise_for_status()
+
+    def record_corridor_outage(self, row):
+        r = self.http.post(f"{self.base}/corridor_outages?on_conflict=area,detected_bucket",
+                           headers={**self.h, "Prefer": "resolution=merge-duplicates,return=minimal"}, json=row)
+        r.raise_for_status()
+
     def snapshot(self, trip, now):
         if trip.get("id"):
-            locs = self._get("locations", {
-                "travel_card_id": f"eq.{trip['id']}", "order": "recorded_at.desc",
-                "limit": config.SNAPSHOT_LOCATION_ROWS, "select": "id,lat,lon,accuracy,speed,recorded_at"})
+            locs = self._locs({"travel_card_id": f"eq.{trip['id']}"}, now)
             act = self._get("trip_activity_state", {
                 "trip_id": f"eq.{trip['id']}",
                 "select": "current_state,duration_minutes,tail_probability,updated_at"})
         else:
-            locs = self._get("locations", {
-                "user_id": f"eq.{trip['user_id']}", "order": "recorded_at.desc",
-                "limit": config.SNAPSHOT_LOCATION_ROWS, "select": "id,lat,lon,accuracy,speed,recorded_at"})
+            locs = self._locs({"user_id": f"eq.{trip['user_id']}"}, now)
             act = []
         alerts = self._get("alerts", {
             "user_id": f"eq.{trip['user_id']}", "created_at": f"gte.{iso(now - 6 * 3600)}",
             "select": "id,type,severity,status,created_at,lat,lon,message,source"})
         assess = self._get("safety_assessments", {"user_id": f"eq.{trip['user_id']}", "select": "isolation_score,safety_status,assessed_at,hazard_zones,risk_factors"})
         return {"trip": trip, "locations": locs, "activity": act[0] if act else None,
-                "alerts": alerts, "assessment": assess[0] if assess else None}
+                "alerts": alerts, "assessment": assess[0] if assess else None,
+                "device_events": self.device_events(trip, now), "device": self.device_info(trip)}
 
     def zones(self, now):
         rows = self._get("unsafe_zones", {"status": "eq.verified", "select": "id,category,severity,lat,lon,radius_m,expires_at"})

@@ -73,7 +73,22 @@ def score_signals(signals, ctx):
     if lost:
         age = lost.detail["age_s"]
         p = 12 if age < 600 else 22 if age < 1800 else 30
-        add(p, f"no location update for {age // 60} min")
+        sil = lost.detail.get("silence")
+        why = ""
+        if sil:
+            # Silence Forensics changes how worried we are, never whether we look: a benign-looking cause lowers the
+            # score, an abrupt cut at full battery and strong signal raises it. Capped so it never jumps a level alone.
+            act, conf = sil["triage"]["action"], sil["confidence"]
+            if act in ("hold", "notify_low", "close") and conf >= 0.5:
+                p = round(p * 0.4)
+                why = f" (likely {sil['top'].replace('_', ' ')})"
+            elif act == "fast":
+                p = min(30, round(p * 1.3))
+                why = f" (abrupt: {sil['top'].replace('_', ' ')})"
+        if lost.detail.get("corridor_outage"):
+            p = round(p * 0.5)       # several travellers went dark together in one area: likely a tower / road outage
+            why += " (several travellers dark in the same area: likely infrastructure)"
+        add(p, f"no location update for {age // 60} min{why}")
 
     rest = by["prolonged_rest"][0] if "prolonged_rest" in by else None
     if rest:

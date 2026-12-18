@@ -21,6 +21,7 @@ from .llm import LLMUnavailable
 from .scoring import score_signals
 from .signals import Signal, extract_signals, last_known, _fixes as _signal_fixes
 from .util import iso, parse_ts, hhmm
+from .silence import analyse_silence, find_silences, label_silence, normalise_rows, _events as _silence_events
 
 log = logging.getLogger("agent")
 
@@ -46,11 +47,98 @@ def _run_inline(fn, *a, **kw):
 
 
 class Engine:
-    def __init__(self, store, llm, find_services, clock, submit=None, insights=None, geocode=None):
+    def __init__(self, store, llm, find_services, clock, submit=None, insights=None, geocode=None, dem=None):
         self.store, self.llm, self.find_services, self.clock = store, llm, find_services, clock
         self.geocode = geocode                         # (lat, lon) -> {name, kind, ...} | None
         self.insights = insights                       # optional InsightService (AI trip analyst)
         self.submit = submit or _run_inline          # production passes a thread-pool submit
+        self.dem = dem                                 # elevation source for the search region (lazy TerrainTilesDem)
+        self._cov = (0.0, None)                        # (built_at, CoverageMap): rebuilt every COVERAGE_REFRESH_S
+        self._region_at = {}                           # (trip, silence start) -> last region computation
+
+
+    # ------------------------------------------------------------------ radio twin / silence forensics helpers
+    def _coverage(self, now):
+        """Crowd-sourced coverage map, rebuilt at most every COVERAGE_REFRESH_S. None when the store cannot supply rows."""
+        built, cov = self._cov
+        if cov is not None and now - built < config.COVERAGE_REFRESH_S:
+            return cov
+        fn = getattr(self.store, "coverage_rows", None)
+        if fn is None:
+            return None
+        try:
+            from .coverage import CoverageMap
+            cov = CoverageMap.from_rows(fn(now), now)
+            self._cov = (now, cov)
+            return cov
+        except Exception:  # noqa: BLE001
+            log.exception("coverage map build failed")
+            return self._cov[1]
+
+    def _corridor_outages(self, states, now, stats):
+        """Several trips dark together in one area = probable infrastructure outage: record ONE advisory."""
+        try:
+            from .coverage import detect_corridor_outages
+            outs = detect_corridor_outages(states)
+        except Exception:  # noqa: BLE001
+            log.exception("corridor outage detection failed")
+            return {}
+        of = {}
+        rec = getattr(self.store, "record_corridor_outage", None)
+        for o in outs:
+            for cid in o["card_ids"]:
+                of[cid] = o["area"]
+            stats["corridor_outages"] = stats.get("corridor_outages", 0) + 1
+            if rec:
+                try:
+                    rec({"area": o["area"], "card_ids": o["card_ids"], "first_dark": iso(o["first_dark"]),
+                         "last_dark": iso(o["last_dark"]), "share": o["share"],
+                         "detected_bucket": int(now // 1800)})
+                except Exception:  # noqa: BLE001
+                    log.exception("could not record corridor outage")
+        return of
+
+    def _silence_persist(self, trip, snap, signals, now):
+        """(a) store the live diagnosis + search region of a current silence; (b) self-label silences that just ended."""
+        up = getattr(self.store, "upsert_silence_event", None)
+        if up is None or not trip.get("id"):
+            return
+        try:
+            lost = next((s for s in signals if s.kind == "signal_lost"), None)
+            sil = lost.detail.get("silence") if lost else None
+            if lost and sil:
+                row = {"travel_card_id": trip["id"], "started_at": iso(lost.at), "features": sil["features"],
+                       "mode_probs": sil["probs"]}
+                key = (trip["id"], round(lost.at))
+                if lost.detail["age_s"] >= config.REGION_MIN_SILENCE_S and now - self._region_at.get(key, 0) >= config.REGION_REFRESH_S:
+                    self._region_at[key] = now
+                    row["region"] = self._region(trip, snap, lost, sil, now)
+                up(row)
+            rows = normalise_rows(snap.get("locations"))
+            evs = _silence_events(snap)
+            for sl in find_silences(rows, config.SIGNAL_LOST_SEC):
+                if now - sl["end"] <= 900:                 # just ended: label it from what the phone did
+                    lab = label_silence(sl, evs)
+                    a = sl["last_before"]
+                    up({"travel_card_id": trip["id"], "started_at": iso(sl["start"]), "ended_at": iso(sl["end"]),
+                        "label": lab["label"], "label_source": lab["label_source"],
+                        "features": {"batt": a["batt"], "charging": a["charging"], "net": a["net"], "bars": a["bars"],
+                                     "backfilled_fixes": len(sl["backfill"])}})
+        except Exception:  # noqa: BLE001
+            log.exception("silence persist failed for trip %s", trip.get("id"))
+
+    def _region(self, trip, snap, lost, sil, now):
+        from .region import TerrainTilesDem, silence_region
+        if self.dem is None:
+            self.dem = TerrainTilesDem()
+        route = trip.get("planned_route")
+        poly = route.get("polyline") if isinstance(route, dict) else None
+        lk = last_known(_signal_fixes(snap.get("locations")))
+        if not lk:
+            return None
+        mode = (trip.get("transport_mode") or "walk")
+        return silence_region(lk["lat"], lk["lon"], lost.detail["age_s"], self.dem, mode, snap.get("coverage"),
+                              sil["probs"], poly)
 
     # ------------------------------------------------------------------ tick
     def tick(self):
@@ -65,16 +153,37 @@ class Engine:
         if self.insights:
             self.insights.begin_tick()
 
-        for trip in trips:
+        cov = self._coverage(now)
+        work, states = [], []
+        for trip in trips:                      # pass 1: look at every active trip
             stats["trips"] += 1
             try:
                 snap = self.store.snapshot(trip, now)
+                snap["coverage"] = cov
                 signals, ctx = extract_signals(snap, zones, now)
                 signals = [s for s in signals if s.kind != "panic"]      # panic has its own incident
+                work.append((trip, snap, signals, ctx))
+                lk = ctx.get("last_known")
+                if lk:
+                    states.append({"card_id": trip["id"], "lat": lk.get("lat"), "lon": lk.get("lon"),
+                                   "last_seen": lk.get("t") or now - (ctx.get("age_s") or 0),
+                                   "silent": (ctx.get("age_s") or 0) >= config.SIGNAL_LOST_SEC})
+            except Exception:  # noqa: BLE001
+                stats["errors"] += 1
+                log.exception("trip %s failed", trip.get("id"))
+
+        outage_of = self._corridor_outages(states, now, stats)
+
+        for trip, snap, signals, ctx in work:     # pass 2: score, persist, sync
+            try:
+                for s in signals:
+                    if s.kind == "signal_lost" and trip["id"] in outage_of:
+                        s.detail["corridor_outage"] = outage_of[trip["id"]]
                 if self.insights:
                     signals += self._analyst(trip, snap, zones, now, stats)
                 res = score_signals(signals, ctx)
                 lk = _lk_dict(ctx.get("last_known"), now)
+                self._silence_persist(trip, snap, signals, now)
                 self._sync(f"trip:{trip['id']}", "trip_risk", res, signals, ctx, trip, now, stats, lk,
                            base={"user_id": trip["user_id"], "travel_card_id": trip["id"]})
                 for s in signals:
