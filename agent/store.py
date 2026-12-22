@@ -113,7 +113,7 @@ class AgentStore:
     def open_panic_alerts(self, now):
         return self._get("alerts", {"type": "eq.panic", "status": "in.(open,acknowledged)",
                                     "created_at": f"gte.{iso(now - 24 * 3600)}",
-                                    "select": "id,user_id,type,severity,status,created_at,lat,lon,message"})
+                                    "select": "id,user_id,type,severity,status,created_at,lat,lon,message,source"})
 
     def get_alert(self, alert_id):
         cols = "id,user_id,type,severity,status,created_at,lat,lon,message,source,travel_card_id,location_accuracy"

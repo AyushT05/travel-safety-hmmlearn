@@ -135,7 +135,7 @@ def template_brief(packet, steps, now):
     inc = packet["incident"]
     kinds = [e["kind"] for e in packet["events"] if e["kind"] in _KIND_PHRASE]
     if inc["kind"] == "panic":
-        headline = "SOS: panic button pressed"
+        headline = "SOS: " + inc["reasons"][0].rstrip(".")
     elif inc["kind"] == "zone_cluster":
         c = packet.get("cluster") or {}
         headline = f"{c.get('travellers', 'Several')} travellers in the same verified hazard zone"

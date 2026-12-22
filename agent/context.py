@@ -54,12 +54,15 @@ def likely_issues(place, night, zones, lat, lon, assessment=None, events=None, w
         seen.add(i)
         out.append({"id": i, "issue": i.replace("_", " "), "why": [why], "confidence": conf})
 
+    if alert_source == "fall":
+        add("fall_injury", "the phone detected a fall and the countdown was not cancelled", "plausible")
+
     kind = (place or {}).get("kind")
     for i, why in _PLACE.get(kind, []):
         add(i, why)
     name = (place or {}).get("name")
     if name:
-        for o in out:
+        for o in [x for x in out if x["id"] != "fall_injury"]:
             o["why"][0] = o["why"][0] + f" ({name})"
 
     for z in zones or []:
@@ -105,4 +108,4 @@ def likely_issues(place, night, zones, lat, lon, assessment=None, events=None, w
         add("no_data_connection", "the SOS arrived by SMS, which means the phone had no data connection")
 
     rank = {"plausible": 0, "possible": 1}
-    return sorted(out, key=lambda o: (rank[o["confidence"]], -len(o["why"])))[:6]
+    return sorted(out, key=lambda o: (o["id"] != "fall_injury", rank[o["confidence"]], -len(o["why"])))[:6]

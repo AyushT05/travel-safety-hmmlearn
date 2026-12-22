@@ -30,6 +30,15 @@ class Signal:
     detail: dict = field(default_factory=dict)
 
 
+# How the SOS was raised, in the words shown to the responder.
+SOS_TEXT = {
+    "app": "SOS button pressed",
+    "fall": "Automatic SOS: a fall was detected and the countdown was not cancelled",
+    "voice": "Voice SOS (secret phrase) triggered",
+    "sms": "SOS received by SMS",
+}
+
+
 def _fixes(locations):
     out = []
     for r in locations or []:
@@ -91,8 +100,8 @@ def extract_signals(snap, zones, now):
         if a.get("type") == "panic" and a.get("status") in ("open", "acknowledged"):
             at = parse_ts(a["created_at"])
             sigs.append(Signal("panic", [f"alert:{a['id']}"], at,
-                               f"Panic button pressed at {hhmm(at)}.",
-                               {"alert_id": a["id"], "lat": a.get("lat"), "lon": a.get("lon")}))
+                               f"{SOS_TEXT.get(a.get('source'), SOS_TEXT['app'])} at {hhmm(at)}.",
+                               {"alert_id": a["id"], "lat": a.get("lat"), "lon": a.get("lon"), "source": a.get("source") or "app"}))
         elif a.get("type") == "deviation" and a.get("status") in ("open", "acknowledged"):
             at = parse_ts(a["created_at"])
             msg = a.get("message") or f"Route deviation detected at {hhmm(at)}."

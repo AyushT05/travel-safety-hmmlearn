@@ -41,13 +41,17 @@ def level_for(score):
     return None
 
 
+from .signals import SOS_TEXT  # noqa: E402
+
+
 def score_signals(signals, ctx):
     by = {}
     for s in signals:
         by.setdefault(s.kind, []).append(s)
 
     if "panic" in by:
-        return Result(100, "critical", ["Panic button pressed (confirmed SOS)."],
+        src = by["panic"][-1].detail.get("source") or "app"
+        return Result(100, "critical", [f"{SOS_TEXT.get(src, SOS_TEXT['app'])}."],
                       sorted({s.kind for s in signals if s.kind in INDEPENDENT}))
 
     pts, reasons = 0.0, []
